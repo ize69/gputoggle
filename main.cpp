@@ -202,7 +202,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g_nid.uID = 1;
     g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAY;
-    g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    g_nid.hIcon = (HICON)LoadImageW(
+    inst,
+    MAKEINTRESOURCEW(101),
+    IMAGE_ICON,
+    0, 0,
+    LR_DEFAULTSIZE
+);
     Shell_NotifyIconW(NIM_ADD, &g_nid);
     UpdateTip();
 
