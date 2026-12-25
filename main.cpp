@@ -83,21 +83,79 @@ static DWORD SetGpu(const std::wstring& id, bool enable, bool& reboot) {
     return error;
 }
 
-static bool IsNvidia(const Gpu& g) { return g.id.rfind(L"PCI\\VEN_10DE", 0) == 0; }
+static bool IsPhysicalGpu(const Gpu& g) {
+    return g.id.rfind(L"PCI\\", 0) == 0;
+}
 
-static bool NvidiaEnabled(const std::vector<Gpu>& gpus) {
-    for (const auto& g : gpus)
-        if (IsNvidia(g) && g.enabled) return true;
-    return false;
+static std::wstring GetGpuManufacturer(const Gpu& g) {
+    if (g.id.find(L"VEN_10DE") != std::wstring::npos)
+        return L"NVIDIA";
+
+    if (g.id.find(L"VEN_1002") != std::wstring::npos)
+        return L"AMD";
+
+    if (g.id.find(L"VEN_8086") != std::wstring::npos)
+        return L"Intel";
+
+    return L"Other";
+}
+
+static int CountEnabledGpus(const std::vector<Gpu>& gpus) {
+    int count = 0;
+
+    for (const auto& g : gpus) {
+        if (IsPhysicalGpu(g) && g.enabled)
+            ++count;
+    }
+
+    return count;
+}
+
+static bool ValidateGpuConfiguration(
+    const std::vector<Gpu>& gpus,
+    const std::vector<bool>& desiredStates
+) {
+    if (gpus.size() != desiredStates.size())
+        return false;
+
+    int enabledCount = 0;
+
+    for (size_t i = 0; i < gpus.size(); ++i) {
+        if (IsPhysicalGpu(gpus[i]) && desiredStates[i])
+            ++enabledCount;
+    }
+
+    return enabledCount >= 1;
 }
 
 static void UpdateTip() {
     std::vector<Gpu> gpus = ListGpus();
-    bool found = false;
-    for (const auto& g : gpus) found = found || IsNvidia(g);
-    wcscpy_s(g_nid.szTip, !found ? L"NVIDIA GPU: not found"
-                        : NvidiaEnabled(gpus) ? L"NVIDIA GPU: Enabled"
-                                              : L"NVIDIA GPU: Disabled");
+
+    int total = 0;
+    int enabled = 0;
+
+    for (const auto& g : gpus) {
+        if (!IsPhysicalGpu(g)) continue;
+
+        total++;
+        if (g.enabled) enabled++;
+    }
+
+    wchar_t tip[128]{};
+
+    if (total == 0) {
+        wcscpy_s(tip, L"GPU Toggle: No GPUs found");
+    }
+    else {
+        swprintf_s(
+            tip,
+            L"GPU Toggle: %d/%d GPUs enabled",
+            enabled,
+            total
+        );
+    }
+
+    wcscpy_s(g_nid.szTip, tip);
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
 
@@ -107,27 +165,38 @@ static void Warn(HWND hwnd, const std::wstring& text) {
 
 static void ToggleNvidia(HWND hwnd) {
     std::vector<Gpu> gpus = ListGpus();
-    bool enable = !NvidiaEnabled(gpus);
-    bool found = false, fallback = false;
-    for (const auto& g : gpus) {
-        if (IsNvidia(g)) found = true;
-        else if (g.enabled && g.id.rfind(L"PCI\\", 0) == 0) fallback = true;
-    }
-    if (!found) return Warn(hwnd, L"No NVIDIA GPU was found.");
-    // Keep another physical adapter on, so the screen stays usable.
-    if (!enable && !fallback)
-        return Warn(hwnd, L"No other physical GPU is enabled, so the NVIDIA GPU was left on.");
 
-    bool needReboot = false;
+    int enabled = CountEnabledGpus(gpus);
+    int total = 0;
+
+    for (const auto& g : gpus)
+        if (IsPhysicalGpu(g)) total++;
+
+    if (total == 0)
+        return Warn(hwnd, L"No physical GPUs were found.");
+
+    bool enable = enabled == 0;
+
+    if (!enable && enabled <= 1)
+        return Warn(hwnd, L"At least one physical GPU must remain enabled.");
+
     for (const auto& g : gpus) {
-        if (!IsNvidia(g) || g.enabled == enable) continue;
+        if (!IsPhysicalGpu(g) || g.enabled == enable)
+            continue;
+
         bool reboot = false;
         DWORD error = SetGpu(g.id, enable, reboot);
-        if (error != ERROR_SUCCESS)
-            Warn(hwnd, L"Could not change " + g.name + L". Error " + std::to_wstring(error));
-        needReboot = needReboot || reboot;
+
+        if (error != ERROR_SUCCESS) {
+            Warn(
+                hwnd,
+                L"Could not change " + g.name +
+                L". Error " + std::to_wstring(error)
+            );
+        }
     }
-    if (needReboot) Warn(hwnd, L"Restart Windows to finish the change.");
+
+    UpdateTip();
 }
 
 static void ShowAdvancedSettings(HWND hwnd) {
@@ -145,7 +214,7 @@ static void OnTray(HWND hwnd, bool leftClick) {
     busy = true;
 
     std::vector<Gpu> gpus = ListGpus();
-    bool on = NvidiaEnabled(gpus);
+    bool on = CountEnabledGpus(gpus) > 0;
 
     HMENU menu = CreatePopupMenu();
 
