@@ -16,6 +16,7 @@ static_assert(sizeof(void*) == 8, "Build as x64: device changes fail under WOW64
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT ID_EXIT = 1;
 constexpr UINT ID_TOGGLE = 2;
+constexpr UINT ID_ADVANCED = 3;
 
 struct Gpu {
     std::wstring name, id;
@@ -129,36 +130,86 @@ static void ToggleNvidia(HWND hwnd) {
     if (needReboot) Warn(hwnd, L"Restart Windows to finish the change.");
 }
 
+static void ShowAdvancedSettings(HWND hwnd) {
+    MessageBoxW(
+        hwnd,
+        L"Advanced Settings\n\nAdditional GPU configuration options will be available here.",
+        L"GPU Toggle - Advanced Settings",
+        MB_OK | MB_ICONINFORMATION
+    );
+}
+
 static void OnTray(HWND hwnd, bool leftClick) {
     static bool busy = false;
     if (busy) return;
     busy = true;
 
-    UINT cmd = ID_TOGGLE;
-    if (!leftClick) {
-        bool on = NvidiaEnabled(ListGpus());
-        HMENU menu = CreatePopupMenu();
-        AppendMenuW(menu, MF_STRING | (on ? MF_CHECKED : 0), ID_TOGGLE, L"NVIDIA GPU enabled");
+    std::vector<Gpu> gpus = ListGpus();
+    bool on = NvidiaEnabled(gpus);
+
+    HMENU menu = CreatePopupMenu();
+
+    if (menu) {
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_TOGGLE,
+            on ? L"Disable NVIDIA GPU" : L"Enable NVIDIA GPU"
+        );
+
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, ID_EXIT, L"Exit");
+
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_ADVANCED,
+            L"Advanced Settings..."
+        );
+
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_EXIT,
+            L"Exit"
+        );
 
         POINT pt;
         GetCursorPos(&pt);
-        SetForegroundWindow(hwnd);  // lets the menu close when you click elsewhere
-        cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+
+        SetForegroundWindow(hwnd);
+
+        UINT cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            nullptr
+        );
+
         PostMessageW(hwnd, WM_NULL, 0, 0);
+
         DestroyMenu(menu);
+
+        switch (cmd) {
+        case ID_TOGGLE:
+            ToggleNvidia(hwnd);
+            UpdateTip();
+            break;
+
+        case ID_ADVANCED:
+            ShowAdvancedSettings(hwnd);
+            break;
+
+        case ID_EXIT:
+            DestroyWindow(hwnd);
+            break;
+        }
     }
 
-    if (cmd == ID_EXIT) {
-        DestroyWindow(hwnd);
-    } else {
-        if (cmd == ID_TOGGLE) ToggleNvidia(hwnd);
-        UpdateTip();
-        // Drop clicks made while busy, so a double-click doesn't toggle twice.
-        MSG m;
-        while (PeekMessageW(&m, hwnd, WM_TRAY, WM_TRAY, PM_REMOVE)) {}
-    }
     busy = false;
 }
 
@@ -169,9 +220,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     switch (msg) {
     case WM_TRAY:
-        if (lp == WM_LBUTTONUP) OnTray(hwnd, true);
-        else if (lp == WM_RBUTTONUP) OnTray(hwnd, false);
-        return 0;
+    if (lp == WM_LBUTTONUP || lp == WM_RBUTTONUP)
+        OnTray(hwnd, true);
+    return 0;
     case WM_DESTROY:
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         PostQuitMessage(0);
