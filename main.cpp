@@ -23,6 +23,8 @@ constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT ID_EXIT = 1;
 constexpr UINT ID_TOGGLE = 2;
 constexpr UINT ID_ADVANCED = 3;
+constexpr UINT ID_APPLY_PROFILE_BASE = 5000;
+constexpr UINT MAX_PROFILE_MENU_ITEMS = 1000;
 
 // Profile Manager controls
 constexpr UINT ID_PROFILE_MANAGER = 4;
@@ -93,6 +95,9 @@ struct GpuProfile {
 };
 
 static std::vector<GpuProfile> g_profiles;
+
+// Forward declaration: ApplyProfile uses this before its definition.
+static void UpdateTip();
 
 static bool ChangeState(HDEVINFO set, SP_DEVINFO_DATA& dev, DWORD state, DWORD scope) {
     SP_PROPCHANGE_PARAMS p{};
@@ -172,6 +177,267 @@ static bool ValidateGpuConfiguration(
 
     return enabledCount >= 1;
 }
+
+
+static int FindActiveProfile(const std::vector<Gpu>& gpus)
+{
+    for (size_t p = 0; p < g_profiles.size(); ++p)
+    {
+        const GpuProfile& profile = g_profiles[p];
+        bool matches = true;
+        int matchedCount = 0;
+
+        for (const auto& gpu : gpus)
+        {
+            if (!IsPhysicalGpu(gpu))
+                continue;
+
+            bool found = false;
+
+            for (const auto& saved : profile.gpus)
+            {
+                if (saved.id == gpu.id)
+                {
+                    found = true;
+                    matchedCount++;
+
+                    if (saved.enabled != gpu.enabled)
+                        matches = false;
+
+                    break;
+                }
+            }
+
+            // A newly detected physical GPU must also be represented.
+            if (!found)
+                matches = false;
+        }
+
+        // Ignore profiles that have no devices matching this computer.
+        if (matches && matchedCount > 0)
+            return static_cast<int>(p);
+    }
+
+    return -1;
+}
+
+
+static void ApplyProfile(HWND hwnd, size_t profileIndex)
+{
+    if (profileIndex >= g_profiles.size())
+        return;
+
+    const GpuProfile& profile = g_profiles[profileIndex];
+
+    std::vector<Gpu> gpus = ListGpus();
+
+    if (gpus.empty())
+    {
+        MessageBoxW(
+            hwnd,
+            L"No GPUs were detected.",
+            L"GPU Toggle",
+            MB_OK | MB_ICONWARNING
+        );
+        return;
+    }
+
+    // Start with the current state of every detected GPU.
+    std::vector<bool> desiredStates;
+
+    for (const auto& gpu : gpus)
+        desiredStates.push_back(gpu.enabled);
+
+    int matchedCount = 0;
+    int missingCount = 0;
+
+    // Apply saved states to matching physical GPUs.
+    for (size_t i = 0; i < gpus.size(); ++i)
+    {
+        if (!IsPhysicalGpu(gpus[i]))
+            continue;
+
+        bool found = false;
+
+        for (const auto& saved : profile.gpus)
+        {
+            if (saved.id == gpus[i].id)
+            {
+                desiredStates[i] = saved.enabled;
+                found = true;
+                matchedCount++;
+                break;
+            }
+        }
+
+        if (!found)
+            missingCount++;
+    }
+
+    if (matchedCount == 0)
+    {
+        MessageBoxW(
+            hwnd,
+            L"None of the GPUs saved in this profile were detected.\n\n"
+            L"No changes have been made.",
+            L"Profile Not Compatible",
+            MB_OK | MB_ICONWARNING
+        );
+        return;
+    }
+
+    // Make sure the requested configuration is safe before changing anything.
+    if (!ValidateGpuConfiguration(gpus, desiredStates))
+    {
+        MessageBoxW(
+            hwnd,
+            L"This profile would leave the computer without an enabled "
+            L"physical GPU.\n\nNo changes have been made.",
+            L"Invalid GPU Configuration",
+            MB_OK | MB_ICONERROR
+        );
+        return;
+    }
+
+    bool rebootRequired = false;
+    bool enableFailed = false;
+    bool disableFailed = false;
+
+    std::wstring errors;
+
+    // ---------------------------------------------------------
+    // PASS 1: Enable every GPU that the profile wants enabled.
+    // Do not disable anything until all required enables succeed.
+    // ---------------------------------------------------------
+
+    for (size_t i = 0; i < gpus.size(); ++i)
+    {
+        if (!IsPhysicalGpu(gpus[i]))
+            continue;
+
+        if (!desiredStates[i] || gpus[i].enabled)
+            continue;
+
+        bool reboot = false;
+        DWORD result = SetGpu(gpus[i].id, true, reboot);
+
+        if (result != ERROR_SUCCESS)
+        {
+            enableFailed = true;
+
+            errors += L"\nFailed to enable: ";
+            errors += gpus[i].name;
+            errors += L" (Error ";
+            errors += std::to_wstring(result);
+            errors += L")\n";
+        }
+        else if (reboot)
+        {
+            rebootRequired = true;
+        }
+    }
+
+    // If an enable failed, do not proceed to disabling GPUs.
+    if (enableFailed)
+    {
+        UpdateTip();
+
+        std::wstring message =
+            L"One or more GPUs could not be enabled.\n\n"
+            L"No GPUs were intentionally disabled by this operation.\n\n"
+            L"Some successful enable operations may already have taken effect.\n\n"
+            L"Errors:\n" + errors;
+
+        if (rebootRequired)
+            message += L"\nA Windows restart may be required.";
+
+        MessageBoxW(
+            hwnd,
+            message.c_str(),
+            L"Profile Partially Applied",
+            MB_OK | MB_ICONWARNING
+        );
+
+        return;
+    }
+
+    // ---------------------------------------------------------
+    // PASS 2: Disable GPUs that the profile wants disabled.
+    // At least one desired-enabled physical GPU has now been
+    // enabled or was already enabled before this operation.
+    // ---------------------------------------------------------
+
+    for (size_t i = 0; i < gpus.size(); ++i)
+    {
+        if (!IsPhysicalGpu(gpus[i]))
+            continue;
+
+        if (desiredStates[i] || !gpus[i].enabled)
+            continue;
+
+        bool reboot = false;
+        DWORD result = SetGpu(gpus[i].id, false, reboot);
+
+        if (result != ERROR_SUCCESS)
+        {
+            disableFailed = true;
+
+            errors += L"\nFailed to disable: ";
+            errors += gpus[i].name;
+            errors += L" (Error ";
+            errors += std::to_wstring(result);
+            errors += L")\n";
+        }
+        else if (reboot)
+        {
+            rebootRequired = true;
+        }
+    }
+
+    UpdateTip();
+
+    std::wstring message;
+
+    if (enableFailed || disableFailed)
+    {
+        message =
+            L"The profile was only partially applied.\n\n"
+            L"Some GPU changes may have succeeded.\n\n"
+            L"Errors:\n" + errors;
+    }
+    else
+    {
+        message =
+            L"The profile \"" + profile.name +
+            L"\" was applied successfully.";
+    }
+
+    if (missingCount > 0)
+    {
+        message += L"\n\n";
+        message += std::to_wstring(missingCount);
+        message += L" physical GPU(s) in the profile were not detected "
+                   L"and were left unchanged.";
+    }
+
+    if (rebootRequired)
+    {
+        message += L"\n\nWindows requires a restart for some changes "
+                   L"to take effect.";
+    }
+
+    MessageBoxW(
+        hwnd,
+        message.c_str(),
+        enableFailed || disableFailed
+            ? L"Profile Partially Applied"
+            : L"Profile Applied",
+        MB_OK | (enableFailed || disableFailed
+            ? MB_ICONWARNING
+            : MB_ICONINFORMATION)
+    );
+}
+
 
 static void UpdateTip() {
     std::vector<Gpu> gpus = ListGpus();
@@ -1176,18 +1442,22 @@ static void ShowAdvancedSettings(HWND hwnd) {
 }
 
 static void OnTray(HWND hwnd, bool leftClick) {
+    (void)leftClick;
+
     static bool busy = false;
-    if (busy) return;
+    if (busy)
+        return;
+
     busy = true;
 
     std::vector<Gpu> gpus = ListGpus();
-    bool on = false;
+    bool nvidiaEnabled = false;
 
-    for (const auto& g : gpus) {
-        if (IsPhysicalGpu(g) &&
-            GetGpuManufacturer(g) == L"NVIDIA" &&
-            g.enabled) {
-            on = true;
+    for (const auto& gpu : gpus) {
+        if (IsPhysicalGpu(gpu) &&
+            GetGpuManufacturer(gpu) == L"NVIDIA" &&
+            gpu.enabled) {
+            nvidiaEnabled = true;
             break;
         }
     }
@@ -1199,10 +1469,51 @@ static void OnTray(HWND hwnd, bool leftClick) {
             menu,
             MF_STRING,
             ID_TOGGLE,
-            on ? L"Disable NVIDIA GPU" : L"Enable NVIDIA GPU"
+            nvidiaEnabled ? L"Disable NVIDIA GPU" : L"Enable NVIDIA GPU"
         );
 
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        // Build the Apply Profile submenu.
+        HMENU profileMenu = CreatePopupMenu();
+
+        if (profileMenu) {
+            if (g_profiles.empty()) {
+                AppendMenuW(
+                    profileMenu,
+                    MF_STRING | MF_GRAYED,
+                    0,
+                    L"No saved profiles"
+                );
+            }
+            else {
+                int activeProfile = FindActiveProfile(gpus);
+
+                size_t count = (std::min)(
+                    g_profiles.size(),
+                    static_cast<size_t>(MAX_PROFILE_MENU_ITEMS)
+                );
+
+                for (size_t i = 0; i < count; ++i) {
+                    UINT flags = MF_STRING;
+
+                    if (static_cast<int>(i) == activeProfile)
+                        flags |= MF_CHECKED;
+
+                    AppendMenuW(
+                        profileMenu,
+                        flags,
+                        ID_APPLY_PROFILE_BASE + static_cast<UINT>(i),
+                        g_profiles[i].name.c_str()
+                    );
+                }
+            }
+
+            AppendMenuW(
+                menu,
+                MF_POPUP,
+                reinterpret_cast<UINT_PTR>(profileMenu),
+                L"Apply Profile"
+            );
+        }
 
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
@@ -1229,9 +1540,8 @@ static void OnTray(HWND hwnd, bool leftClick) {
             L"Exit"
         );
 
-        POINT pt;
+        POINT pt{};
         GetCursorPos(&pt);
-
         SetForegroundWindow(hwnd);
 
         UINT cmd = TrackPopupMenu(
@@ -1245,7 +1555,6 @@ static void OnTray(HWND hwnd, bool leftClick) {
         );
 
         PostMessageW(hwnd, WM_NULL, 0, 0);
-
         DestroyMenu(menu);
 
         switch (cmd) {
@@ -1258,13 +1567,24 @@ static void OnTray(HWND hwnd, bool leftClick) {
             ShowAdvancedSettings(hwnd);
             break;
 
+        case ID_PROFILE_MANAGER:
+            ShowProfileManager(hwnd);
+            break;
+
         case ID_EXIT:
             DestroyWindow(hwnd);
             break;
 
-        case ID_PROFILE_MANAGER:
-        ShowProfileManager(hwnd);
-        break;
+        default:
+            if (cmd >= ID_APPLY_PROFILE_BASE &&
+                cmd < ID_APPLY_PROFILE_BASE + MAX_PROFILE_MENU_ITEMS) {
+                size_t profileIndex =
+                    static_cast<size_t>(cmd - ID_APPLY_PROFILE_BASE);
+
+                if (profileIndex < g_profiles.size())
+                    ApplyProfile(hwnd, profileIndex);
+            }
+            break;
         }
     }
 
